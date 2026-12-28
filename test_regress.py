@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from regress import Icarus, Job, XSim, judge, load_tests, main, run_all, run_test
+from regress import Icarus, Job, XSim, judge, load_tests, main, make_job, run_all, run_test
 
 UVM_SUMMARY = """UVM_INFO @ 0: reporter [RNTST] Running test my_test...
 --- UVM Report Summary ---
@@ -18,6 +18,8 @@ UVM_FATAL :    {fatals}
 @pytest.mark.parametrize("log", [
     "TEST PASSED",
     "PASS: reset\nALL DECODER TESTS PASSED\n$finish called",
+    "Errors: 0\nFailed: 0\nTEST PASSED",
+    "# Errors: 0, Warnings: 2\nTEST PASSED",
 ])
 def test_clear_pass(log):
     assert judge(log) == (True, "")
@@ -30,6 +32,15 @@ def test_clear_pass(log):
     "Fatal: BUY ORDER FAIL: price",         # XSim style
     "FATAL: tb.sv:65: wrong price",         # Icarus style
     "Error: assertion violated\nALL TESTS PASSED",  # error, then a pass message
+    "NOT ALL TESTS PASSED",
+    "** Error: wrong price\nTEST PASSED",   # ModelSim and Questa style
+    "# ** Error (suppressible): bad\nTEST PASSED",
+    "ERROR at 50ns: wrong price\nTEST PASSED",
+    "50ns ERROR: wrong price\nTEST PASSED",
+    "tb.sv:12: error: wrong price\nTEST PASSED",
+    "Failed: price\nTEST PASSED",
+    "Failed: 0, expected 5\nTEST PASSED",   # a value, not a count of zero
+    "Errors: 3\nTEST PASSED",
 ])
 def test_everything_else_fails(log):
     assert judge(log)[0] is False
@@ -37,6 +48,20 @@ def test_everything_else_fails(log):
 
 def test_reports_the_first_problem():
     assert judge("PASS: reset\nFatal: first\nFatal: second")[1] == "Fatal: first"
+
+
+@pytest.mark.parametrize("log, passed", [
+    ("Done: 0 errors", True),
+    ("Done: 10 errors", False),
+    ("FAIL x5\nDone: 0 errors", False),     # a failure still wins
+    ("TEST PASSED", False),                 # the custom message replaces this one
+])
+def test_custom_pass_message(log, passed):
+    assert judge(log, pass_message="Done: 0 errors")[0] is passed
+
+
+def test_custom_pass_message_matches_whole_words():
+    assert judge("10 errors", pass_message="0 errors")[0] is False
 
 
 def test_uvm_summary_spacing_does_not_matter():
@@ -98,6 +123,32 @@ def test_whole_run(tmp_path, sim, timeout, passed, reason):
     assert reason in result[1]
 
 
+def test_data_files_are_copied_for_the_run(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tb.sv").write_text("")
+    (tmp_path / "programs").mkdir()
+    (tmp_path / "programs" / "a.hex").write_text("TEST PASSED")
+    job = make_job("tb", [tmp_path / "tb.sv"], data=["programs/*.hex"])
+    sim = FakeSim(run="print(open('programs/a.hex').read())")
+    assert run_test(sim, job, tmp_path / "tb.log", 20) == (True, "")
+
+
+def test_data_dir_changes_where_paths_start(tmp_path):
+    (tmp_path / "mem").mkdir()
+    (tmp_path / "mem" / "font.hex").write_text("")
+    path = write_list(tmp_path, """
+        pass_message = "Done: 0 errors"
+        [[test]]
+        top = "a"
+        sources = ["a.sv"]
+        data = ["font.hex"]
+        data_dir = "mem"
+    """)
+    [job], _ = load_tests(path)
+    assert [str(target) for _, target in job.data] == ["font.hex"]
+    assert job.pass_message == "Done: 0 errors"
+
+
 def write_list(folder, text):
     (folder / "a.sv").write_text("")
     path = folder / "regress.toml"
@@ -126,6 +177,10 @@ def test_loads_a_list(tmp_path):
     ("[[test]]\ntop = 'a'\nsources = ['missing.sv']", "file not found"),
     ("[[test]]\ntop = 'a'\nsorces = ['a.sv']", "unknown option"),
     ("[[test]]\ntop = 'a'\nsources = ['a.sv']\n" * 2, "listed twice"),
+    ("[[test]]\ntop = 'a'\nsources = ['a.sv']\ndata = ['no.hex']", "data file not found"),
+    ("[[test]]\ntop = 'a'\nsources = ['a.sv']\ndata = ['../x.hex']", "must be inside"),
+    ("[[test]]\ntop = 'a'\nsources = ['a.sv']\ndata = 'a.hex'", "needs to be a list"),
+    ("pass_message = ''\n[[test]]\ntop = 'a'\nsources = ['a.sv']", "some text"),
     ("[[test]", "Expected"),                # broken TOML
 ])
 def test_a_bad_list_stops_everything(tmp_path, text, message):

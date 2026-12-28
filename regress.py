@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -30,6 +30,8 @@ class Job:
     uvm: bool = False
     uvm_test: str | None = None  # which UVM test class to run
     seed: int | None = None
+    pass_message: str | None = None  # text that means "passed", if not the usual
+    data: list = field(default_factory=list)  # (file, where it goes in build_dir)
 
     @property
     def name(self):
@@ -92,13 +94,35 @@ SIMULATORS = {"xsim": XSim, "icarus": Icarus}
 # "TEST PASSED", or a summary such as "ALL DECODER TESTS PASSED".
 PASS_LINE = re.compile(r"\bTEST PASSED\b|\bALL\b.*\bTESTS PASSED\b")
 
-# "FAIL" anywhere, or a line that starts with Error:/Fatal: in any case.
-FAIL_LINE = re.compile(r"\bFAIL(ED)?\b|^\s*(?i:error|fatal)\s*:")
+# "NOT ALL TESTS PASSED" contains a pass message but means the opposite.
+NEGATIVE = re.compile(r"\b(not|no)\b", re.IGNORECASE)
 
-UVM_PROBLEM = re.compile(r"^\s*UVM_(ERROR|FATAL)\s+(?![\s:])|^\s*(?i:error|fatal)\s*:")
+# A line that starts with Error: or Fatal: in any case. Some simulators put
+# "**" or "file.sv:12:" in front of it.
+ERROR_START = r"^(?:\S+:\d+:)?\W*(?i:error|fatal)\s*(?::|\(|(?i:at)\b)"
+
+FAIL_LINE = re.compile("|".join([
+    ERROR_START,
+    r"\bFAIL(ED)?\b",                   # FAIL or FAILED anywhere
+    r"^\W*(ERROR|FATAL)\b",             # a line that starts with ERROR
+    r"\b(ERROR|FATAL)\s*:",             # ERROR: anywhere, such as after a time
+    # "Failed: price" or "Errors: 3", but not a zero count such as "Errors: 0".
+    r"^\W*(?i:errors|failed|failures?)\s*:(?!\s*0\s*(?:$|,\s*(?i:warnings?)\b))",
+]))
+
+UVM_PROBLEM = re.compile(r"^\s*UVM_(ERROR|FATAL)\s+(?![\s:])|" + ERROR_START)
 
 
-def judge(log, uvm=False):
+def says_passed(line, pass_message=None):
+    """Is this line a pass message? pass_message replaces the usual ones."""
+    if pass_message:
+        # Match whole words, so "0 errors" doesn't match "10 errors".
+        found = re.search(rf"(?<!\w){re.escape(pass_message)}(?!\w)", line)
+        return found is not None
+    return bool(PASS_LINE.search(line)) and not NEGATIVE.search(line)
+
+
+def judge(log, uvm=False, pass_message=None):
     """Read a simulation log and return (passed, reason).
 
     A test must prove that it passed. If there is no clear result, it fails.
@@ -109,7 +133,7 @@ def judge(log, uvm=False):
             return False, line.strip()
 
     if not uvm:
-        if PASS_LINE.search(log):
+        if any(says_passed(line, pass_message) for line in log.splitlines()):
             return True, ""
         return False, "no pass message in the log"
 
@@ -178,6 +202,9 @@ def run_test(simulator, job, log_path, timeout):
     simulator.check(job)
     shutil.rmtree(job.build_dir, ignore_errors=True)   # never reuse an old build
     job.build_dir.mkdir(parents=True, exist_ok=True)
+    for source, target in job.data:
+        (job.build_dir / target).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source, job.build_dir / target)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
 
@@ -196,7 +223,7 @@ def run_test(simulator, job, log_path, timeout):
             output = log_path.read_bytes()[start:].decode(errors="replace")
             output = output.lstrip("\n").partition("\n")[2]
             if stage == "run":
-                passed, reason = judge(output, job.uvm)
+                passed, reason = judge(output, job.uvm, job.pass_message)
                 if passed and code != 0:
                     return False, f"simulator exited with code {code}"
                 return passed, reason
@@ -208,11 +235,30 @@ def run_test(simulator, job, log_path, timeout):
 
 # test list
 
-FILE_OPTIONS = {"sim", "timeout", "test"}
-TEST_OPTIONS = {"top", "sources", "uvm", "uvm_test", "seed"}
+FILE_OPTIONS = {"sim", "timeout", "pass_message", "test"}
+TEST_OPTIONS = {"top", "sources", "data", "data_dir", "uvm", "uvm_test", "seed"}
 
 
-def make_job(top, sources, uvm=False, uvm_test=None, seed=None):
+def find_data(top, patterns, folder):
+    """Find the data files a test reads, such as the .hex files for $readmemh.
+
+    Each test runs in its own build folder, so the files are copied there. They
+    keep their path from folder: programs/a.hex is still programs/a.hex.
+    """
+    found = {}
+    for pattern in patterns:
+        if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+            raise ValueError(f"{top}: data files must be inside {folder}: {pattern}")
+        files = [path for path in sorted(folder.glob(pattern)) if path.is_file()]
+        if not files:
+            raise ValueError(f"{top}: data file not found: {folder / pattern}")
+        for path in files:
+            found[path.relative_to(folder)] = path.resolve()
+    return [(source, target) for target, source in found.items()]
+
+
+def make_job(top, sources, uvm=False, uvm_test=None, seed=None,
+             pass_message=None, data=(), data_dir=Path()):
     """Check one test's settings and turn them into a Job."""
     if uvm_test and not uvm:
         raise ValueError(f"{top}: a UVM test name needs UVM turned on")
@@ -224,7 +270,8 @@ def make_job(top, sources, uvm=False, uvm_test=None, seed=None):
     for source in sources:
         if not source.is_file():
             raise ValueError(f"{top}: file not found: {source}")
-    job = Job(top, [s.resolve() for s in sources], Path(), uvm, uvm_test, seed)
+    job = Job(top, [s.resolve() for s in sources], Path(), uvm, uvm_test, seed,
+              pass_message, find_data(top, data, data_dir))
     job.build_dir = (Path("build") / job.name).resolve()
     return job
 
@@ -247,11 +294,21 @@ def load_tests(path):
     if unknown:
         raise ValueError(f"unknown option in {path}: {', '.join(sorted(unknown))}")
 
+    pass_message = settings.get("pass_message")
+    if pass_message is not None and (not isinstance(pass_message, str)
+                                     or not pass_message.strip()):
+        raise ValueError("pass_message needs to be some text")
+
     jobs = []
     for test in tests:
+        for option in ("sources", "data"):
+            if not isinstance(test.get(option, []), list):
+                raise ValueError(f"{test['top']}: {option} needs to be a list in [ ]")
         # File paths are relative to the folder that holds the list.
         sources = [path.parent / s for s in test.get("sources", [])]
-        jobs.append(make_job(**{**test, "sources": sources}))
+        jobs.append(make_job(**{**test, "sources": sources,
+                                "data_dir": path.parent / test.get("data_dir", "."),
+                                "pass_message": pass_message}))
     names = [job.name for job in jobs]
     for name in names:
         if names.count(name) > 1:
@@ -291,15 +348,22 @@ def main(argv=None):
     parser.add_argument("--uvm", action="store_true", help="this is a UVM testbench")
     parser.add_argument("--test", help="UVM test name (needs --uvm)")
     parser.add_argument("--seed", type=int, help="random seed")
+    parser.add_argument("--data", action="append", default=[], metavar="FILE",
+                        help="file the testbench reads, such as a .hex file (repeatable)")
+    parser.add_argument("--pass-message", metavar="TEXT",
+                        help="text the testbench prints when it passes")
     parser.add_argument("--timeout", type=float, help="seconds allowed per test")
     args = parser.parse_args(argv)
 
-    if not args.top and (args.sources or args.uvm or args.test or args.seed is not None):
-        parser.error("source files, --uvm, --test and --seed need --top")
+    if not args.top and (args.sources or args.uvm or args.test or args.seed is not None
+                         or args.data or args.pass_message):
+        parser.error("source files, --uvm, --test, --seed, --data and "
+                     "--pass-message need --top")
 
     try:
         if args.top:
-            jobs = [make_job(args.top, args.sources, args.uvm, args.test, args.seed)]
+            jobs = [make_job(args.top, args.sources, args.uvm, args.test, args.seed,
+                             args.pass_message, args.data)]
             settings = {}
         else:
             if not args.config.is_file():
